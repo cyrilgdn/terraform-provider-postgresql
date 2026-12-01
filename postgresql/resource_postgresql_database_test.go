@@ -8,11 +8,62 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blang/semver"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/lib/pq"
 )
+
+type terminateConnection struct {
+	queries []string
+	errors  []error
+}
+
+func (c *terminateConnection) Exec(query string, _ ...any) (sql.Result, error) {
+	c.queries = append(c.queries, query)
+	if len(c.errors) == 0 {
+		return nil, nil
+	}
+	err := c.errors[0]
+	c.errors = c.errors[1:]
+	return nil, err
+}
+
+func (*terminateConnection) Query(string, ...any) (*sql.Rows, error) {
+	return nil, nil
+}
+
+func (*terminateConnection) QueryRow(string, ...any) *sql.Row {
+	return nil
+}
+
+func TestTerminateBConnectionsFiltersUnownedSessions(t *testing.T) {
+	db := &DBConnection{version: semver.MustParse("16.0.0")}
+	conn := &terminateConnection{}
+
+	if err := terminateBConnections(db, conn, "test_database"); err != nil {
+		t.Fatalf("terminateBConnections() returned an error: %v", err)
+	}
+	if len(conn.queries) != 2 {
+		t.Fatalf("terminateBConnections() executed %d queries, want 2", len(conn.queries))
+	}
+	if !strings.Contains(conn.queries[1], "pg_has_role(usesysid, 'USAGE')") {
+		t.Errorf("termination query does not filter inaccessible sessions: %s", conn.queries[1])
+	}
+}
+
+func TestTerminateBConnectionsIgnoresPermissionDenied(t *testing.T) {
+	db := &DBConnection{version: semver.MustParse("16.0.0")}
+	conn := &terminateConnection{errors: []error{
+		nil,
+		&pq.Error{Code: "42501", Message: "permission denied to terminate process"},
+	}}
+
+	if err := terminateBConnections(db, conn, "test_database"); err != nil {
+		t.Fatalf("terminateBConnections() returned an error for an inaccessible session: %v", err)
+	}
+}
 
 func TestAccPostgresqlDatabase_Basic(t *testing.T) {
 	n := newTestAccDatabaseNames()

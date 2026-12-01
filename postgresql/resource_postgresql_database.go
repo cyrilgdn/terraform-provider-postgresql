@@ -317,7 +317,15 @@ func resourcePostgreSQLDatabaseDelete(db *DBConnection, d *schema.ResourceData) 
 
 	sql := fmt.Sprintf("DROP DATABASE %s %s", pq.QuoteIdentifier(dbName), dropWithForce)
 	if _, err := conn.Exec(sql); err != nil {
-		return fmt.Errorf("error dropping database: %w", err)
+		var pqErr *pq.Error
+		if db.featureSupported(featureForceDropDatabase) && errors.As(err, &pqErr) && pqErr.Code == "42501" {
+			sql = fmt.Sprintf("DROP DATABASE %s", pq.QuoteIdentifier(dbName))
+			if _, plainErr := conn.Exec(sql); plainErr != nil {
+				return fmt.Errorf("error dropping database: %w", plainErr)
+			}
+		} else {
+			return fmt.Errorf("error dropping database: %w", err)
+		}
 	}
 
 	d.SetId("")
@@ -812,8 +820,17 @@ func terminateBConnections(db *DBConnection, conn QueryAble, dbName string) erro
 	if db.featureSupported(featurePid) {
 		pid = "pid"
 	}
-	terminateSql = fmt.Sprintf("SELECT pg_terminate_backend(%s) FROM pg_stat_activity WHERE datname = %s AND %s <> pg_backend_pid()", pid, pq.QuoteLiteral(dbName), pid)
+	terminateSql = fmt.Sprintf(
+		"SELECT pg_terminate_backend(%s) FROM pg_stat_activity WHERE datname = %s AND %s <> pg_backend_pid() AND pg_has_role(usesysid, 'USAGE')",
+		pid,
+		pq.QuoteLiteral(dbName),
+		pid,
+	)
 	if _, err := conn.Exec(terminateSql); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "42501" {
+			return nil
+		}
 		return fmt.Errorf("error terminating database connections: %w", err)
 	}
 
