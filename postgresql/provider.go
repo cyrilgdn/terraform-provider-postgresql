@@ -245,6 +245,7 @@ func Provider() *schema.Provider {
 		},
 
 		DataSourcesMap: map[string]*schema.Resource{
+			"postgresql_databases": dataSourcePostgreSQLDatabases(),
 			"postgresql_schemas":   dataSourcePostgreSQLDatabaseSchemas(),
 			"postgresql_tables":    dataSourcePostgreSQLDatabaseTables(),
 			"postgresql_sequences": dataSourcePostgreSQLDatabaseSequences(),
