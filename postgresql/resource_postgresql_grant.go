@@ -360,7 +360,7 @@ func readColumnRolePrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 
 	var rows *sql.Rows
 
-	// The attacl column of pg_attribute contains information only about explicit column grants
+	// Tables and views both store explicit column grants in pg_attribute.attacl.
 	query := `
 SELECT relname AS table_name, attname AS column_name, array_agg(privilege_type) AS column_privileges
 FROM (SELECT relname, attname, (aclexplode(attacl)).*
@@ -369,7 +369,7 @@ FROM (SELECT relname, attname, (aclexplode(attacl)).*
                JOIN pg_attribute ON pg_class.oid = attrelid
       WHERE nspname = $2
         AND relname = $3
-        AND relkind = $4)
+        AND relkind IN ($4, 'v'))
          AS col_privs
          JOIN pg_roles ON pg_roles.oid = col_privs.grantee
 WHERE rolname = $1
