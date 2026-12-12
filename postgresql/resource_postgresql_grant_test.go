@@ -383,6 +383,58 @@ func TestAccPostgresqlGrant(t *testing.T) {
 	})
 }
 
+func TestAccPostgresqlGrantViewColumns(t *testing.T) {
+	skipIfNotAcc(t)
+
+	dbSuffix, teardown := setupTestDatabase(t, true, true)
+	defer teardown()
+	dbName, roleName := getTestDBNames(dbSuffix)
+	config := getTestConfig(t)
+	dbExecute(t, config.connStr(dbName), "CREATE VIEW test_schema.test_view AS SELECT 1 AS id, 2 AS value, 3 AS private_value")
+
+	grant := fmt.Sprintf(`
+	resource "postgresql_grant" "test" {
+		database    = "%s"
+		role        = "%s"
+		schema      = "test_schema"
+		object_type = "column"
+		objects     = ["test_view"]
+		columns     = ["id", "value"]
+		privileges  = ["SELECT"]
+	}
+	`, dbName, roleName)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featurePrivileges)
+		},
+		Providers: testAccProviders,
+		Steps: []resource.TestStep{
+			{
+				Config: grant,
+				Check: func(*terraform.State) error {
+					db := connectAsTestRole(t, roleName, dbName)
+					defer closeDB(t, db)
+					if err := testHasGrantForQuery(db, "SELECT id, value FROM test_schema.test_view", true); err != nil {
+						return err
+					}
+					return testHasGrantForQuery(db, "SELECT private_value FROM test_schema.test_view", false)
+				},
+			},
+			{Config: grant, PlanOnly: true},
+			{
+				PreConfig: func() {
+					dbExecute(t, config.connStr(dbName), fmt.Sprintf("REVOKE SELECT (value) ON test_schema.test_view FROM %s", roleName))
+				},
+				Config:             grant,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
 func TestAccPostgresqlGrantColumns(t *testing.T) {
 	skipIfNotAcc(t)
 
