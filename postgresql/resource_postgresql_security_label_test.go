@@ -38,6 +38,30 @@ func TestAccPostgresqlSecurityLabel_Basic(t *testing.T) {
 	})
 }
 
+func TestAccPostgresqlSecurityLabel_SingleConnection(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featureSecurityLabel)
+			testSuperuserPreCheck(t)
+		},
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlSecurityLabelDestroy,
+		Steps: []resource.TestStep{
+			{
+				// See TestAccPostgresqlDatabase_SingleConnection about connect_timeout.
+				Config: `
+provider "postgresql" {
+  max_connections = 1
+  connect_timeout = 172
+}
+` + testAccPostgresqlSecurityLabelConfig,
+				Check: testAccCheckPostgresqlSecurityLabelExists("postgresql_security_label.test_label"),
+			},
+		},
+	})
+}
+
 func TestAccPostgresqlSecurityLabel_Update(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {

@@ -343,6 +343,22 @@ func (c *Client) Connect() (*DBConnection, error) {
 	return conn, nil
 }
 
+// connectOutsidePool opens a single connection to the same database as db, which does not count against
+// max_connections. The caller has to close it.
+//
+// It is for code which already holds a connection of the pool and needs a second one:
+// waiting for it in the pool blocks forever once all the connections are held this way.
+func (db *DBConnection) connectOutsidePool() (*DBConnection, error) {
+	dsn := db.client.config.connStr(db.client.databaseName)
+	conn, err := db.client.connectWithRetry(context.Background(), proxyDriverName, dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(1)
+
+	return &DBConnection{conn, db.client, db.version}, nil
+}
+
 // connectWithRetry opens a connection to dsn, retrying transient failures up
 // to c.config.MaxConnRetries times or until c.config.ConnectionRetryTimeoutSeconds
 // elapses, whichever comes first. postgresDriverName is the database/sql

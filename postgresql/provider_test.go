@@ -12,6 +12,12 @@ import (
 var testAccProviders map[string]*schema.Provider
 var testAccProvider *schema.Provider
 
+// testAccProviderFactories is for tests with their own provider block,
+// as the test framework adds an empty one when testAccProviders is used.
+var testAccProviderFactories = map[string]func() (*schema.Provider, error){
+	"postgresql": func() (*schema.Provider, error) { return Provider(), nil },
+}
+
 func init() {
 	testAccProvider = Provider()
 	testAccProviders = map[string]*schema.Provider{

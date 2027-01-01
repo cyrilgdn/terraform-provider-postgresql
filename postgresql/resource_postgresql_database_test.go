@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"testing"
 
@@ -338,6 +339,83 @@ resource postgresql_database "test_db" {
 		},
 	})
 
+}
+
+// Managing databases must work with a single connection in the pool.
+// The provider used to wait for a second one while holding the first, which blocked forever.
+func TestAccPostgresqlDatabase_SingleConnection(t *testing.T) {
+	skipIfNotAcc(t)
+
+	config := getTestConfig(t)
+	stateConfig := func(firstOwner string) string {
+		// connect_timeout is part of the key of the connection pools, which are global:
+		// a value not used by any other test gives this test its own pool.
+		return fmt.Sprintf(`
+provider "postgresql" {
+  max_connections = 1
+  connect_timeout = 171
+}
+
+resource "postgresql_role" "owner" {
+  name = "single_conn_owner"
+}
+
+resource "postgresql_role" "new_owner" {
+  name = "single_conn_new_owner"
+}
+
+resource "postgresql_role" "other" {
+  name = "single_conn_other"
+}
+
+resource "postgresql_database" "test_db" {
+  name                   = "single_conn_db"
+  owner                  = postgresql_role.%s.name
+  is_template            = true
+  alter_object_ownership = true
+}
+
+resource "postgresql_database" "others" {
+  count = 3
+  name  = "single_conn_db${count.index}"
+  owner = postgresql_role.other.name
+}
+
+# Needs the same lock as the databases, on the same connection pool.
+resource "postgresql_default_privileges" "test" {
+  database    = "postgres"
+  owner       = "%s"
+  role        = postgresql_role.other.name
+  object_type = "table"
+  privileges  = ["SELECT"]
+}
+`, firstOwner, config.Username)
+	}
+
+	steps := []resource.TestStep{
+		{
+			Config: stateConfig("owner"),
+			Check: resource.ComposeTestCheckFunc(
+				testAccCheckPostgresqlDatabaseExists("postgresql_database.test_db"),
+				resource.TestCheckResourceAttr("postgresql_database.test_db", "owner", "single_conn_owner"),
+				checkUserMembership(t, config.Username, "single_conn_owner", false),
+			),
+		},
+	}
+	// Changing the owner requires to be a member of both roles, which the provider does not handle.
+	if os.Getenv("PGSUPERUSER") != "false" {
+		steps = append(steps, resource.TestStep{
+			Config: stateConfig("new_owner"),
+			Check:  resource.TestCheckResourceAttr("postgresql_database.test_db", "owner", "single_conn_new_owner"),
+		})
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps:             steps,
+	})
 }
 
 func checkUserMembership(
