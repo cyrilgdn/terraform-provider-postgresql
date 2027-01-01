@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"net"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/blang/semver"
 )
@@ -73,6 +76,73 @@ func TestConfigConnStr(t *testing.T) {
 		}
 
 	}
+}
+
+// The connection string is the key of the connection pools, so it must not change between two calls.
+func TestConfigConnStrIsStable(t *testing.T) {
+	config := &Config{
+		Scheme:          "postgres",
+		SSLMode:         "disable",
+		ApplicationName: "Terraform provider",
+		ExpectedVersion: semver.MustParse("9.0.0"),
+		SSLRootCertPath: "/path/to/root.pem",
+	}
+
+	want := config.connStr("postgres")
+	for range 100 {
+		if got := config.connStr("postgres"); got != want {
+			t.Fatalf("Config.connStr() returned %q, then %q", want, got)
+		}
+	}
+}
+
+// Parallel calls to Connect for the same database must not open one connection each,
+// as they are not limited by max_connections.
+func TestConnectSharesConnectionAttempt(t *testing.T) {
+	// This server accepts connections but never answers, so the first attempt is still in progress
+	// when the other calls are made.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 10)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+
+	config := &Config{
+		Scheme:                        "postgres",
+		Host:                          "127.0.0.1",
+		Port:                          listener.Addr().(*net.TCPAddr).Port,
+		Username:                      "postgres",
+		SSLMode:                       "disable",
+		ConnectionRetryTimeoutSeconds: 30,
+	}
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if _, err := config.NewClient("postgres").Connect(); err == nil {
+				t.Error("Connect() expected an error, got nil")
+			}
+		})
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := len(accepted); got != 1 {
+		t.Errorf("expected 1 connection for 10 parallel calls, got %d", got)
+	}
+
+	_ = listener.Close()
+	for len(accepted) > 0 {
+		_ = (<-accepted).Close()
+	}
+	wg.Wait()
 }
 
 // flakyPingDriver is a fake database/sql/driver.Driver whose connections fail

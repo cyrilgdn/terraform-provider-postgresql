@@ -117,7 +117,7 @@ func resourcePostgreSQLSecurityLabelReadImpl(db *DBConnection, d *schema.Resourc
 	defer deferredRollback(txn)
 
 	query := "SELECT objtype, provider, objname, label FROM pg_seclabels WHERE objtype = $1 and objname = $2 and provider = $3"
-	row := db.QueryRow(query, objectType, quoteIdentifier(objectName), quoteIdentifier(provider))
+	row := txn.QueryRow(query, objectType, quoteIdentifier(objectName), quoteIdentifier(provider))
 
 	var label, newObjectName, newProvider string
 	err = row.Scan(&objectType, &newProvider, &newObjectName, &label)

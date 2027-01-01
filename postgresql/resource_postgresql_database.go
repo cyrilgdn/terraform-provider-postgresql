@@ -135,10 +135,17 @@ func createDatabase(db *DBConnection, d *schema.ResourceData) error {
 		if err != nil {
 			return err
 		}
+		defer deferredRollback(lockTxn)
 		if err := pgLockRole(lockTxn, currentUser); err != nil {
 			return err
 		}
-		defer deferredRollback(lockTxn)
+
+		// CREATE DATABASE cannot be executed in the transaction holding the lock.
+		db, err = db.connectOutsidePool()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
 
 		// Needed in order to set the owner of the db if the connection user is not a
 		// superuser
@@ -170,8 +177,10 @@ func createDatabase(db *DBConnection, d *schema.ResourceData) error {
 
 	switch v, ok := d.GetOk(dbTemplateAttr); {
 	case ok && strings.ToUpper(v.(string)) == "DEFAULT":
+		defer db.client.suspendIdleConnections("template1")()
 		fmt.Fprint(b, " TEMPLATE DEFAULT")
 	case ok:
+		defer db.client.suspendIdleConnections(v.(string))()
 		fmt.Fprint(b, " TEMPLATE ", pq.QuoteIdentifier(v.(string)))
 	case v.(string) == "":
 		fmt.Fprint(b, " TEMPLATE template0")
@@ -244,10 +253,20 @@ func resourcePostgreSQLDatabaseDelete(db *DBConnection, d *schema.ResourceData) 
 	var err error
 	if owner != "" {
 		lockTxn, err := startTransaction(db.client, "")
-		if err := pgLockRole(lockTxn, currentUser); err != nil {
+		if err != nil {
 			return err
 		}
 		defer deferredRollback(lockTxn)
+		if err := pgLockRole(lockTxn, currentUser); err != nil {
+			return err
+		}
+
+		// DROP DATABASE cannot be executed in the transaction holding the lock.
+		db, err = db.connectOutsidePool()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
 
 		// Needed in order to set the owner of the db if the connection user is not a
 		// superuser
@@ -429,7 +448,7 @@ func resourcePostgreSQLDatabaseUpdate(db *DBConnection, d *schema.ResourceData) 
 	return resourcePostgreSQLDatabaseReadImpl(db, d)
 }
 
-func setDBName(db QueryAble, d *schema.ResourceData) error {
+func setDBName(db *DBConnection, d *schema.ResourceData) error {
 	if !d.HasChange(dbNameAttr) {
 		return nil
 	}
@@ -440,6 +459,8 @@ func setDBName(db QueryAble, d *schema.ResourceData) error {
 	if n == "" {
 		return errors.New("error setting database name to an empty string")
 	}
+
+	defer db.client.suspendIdleConnections(o)()
 
 	sql := fmt.Sprintf("ALTER DATABASE %s RENAME TO %s", pq.QuoteIdentifier(o), pq.QuoteIdentifier(n))
 	if _, err := db.Exec(sql); err != nil {
@@ -459,33 +480,33 @@ func setDBOwner(db *DBConnection, d *schema.ResourceData) error {
 	if owner == "" {
 		return nil
 	}
-	currentUser := db.client.config.getDatabaseUsername()
+	dbName := d.Get(dbNameAttr).(string)
 
-	lockTxn, err := startTransaction(db.client, "")
-	if err := pgLockRole(lockTxn, currentUser); err != nil {
-		return err
-	}
-	defer deferredRollback(lockTxn)
-
-	//needed in order to set the owner of the db if the connection user is not a superuser
-	ownerGranted, err := grantRoleMembership(db, owner, currentUser)
+	txn, err := startTransaction(db.client, "")
 	if err != nil {
 		return err
 	}
-	if ownerGranted {
-		defer func() {
-			_, err = revokeRoleMembership(db, owner, currentUser)
-		}()
+	defer deferredRollback(txn)
+
+	if err := pgLockRole(txn, db.client.config.getDatabaseUsername()); err != nil {
+		return err
 	}
 
-	dbName := d.Get(dbNameAttr).(string)
-
-	sql := fmt.Sprintf("ALTER DATABASE %s OWNER TO %s", pq.QuoteIdentifier(dbName), pq.QuoteIdentifier(owner))
-	if _, err := db.Exec(sql); err != nil {
-		return fmt.Errorf("error updating database OWNER: %w", err)
+	// Needed in order to set the owner of the db if the connection user is not a superuser
+	if err := withRolesGranted(txn, []string{owner}, func() error {
+		sql := fmt.Sprintf("ALTER DATABASE %s OWNER TO %s", pq.QuoteIdentifier(dbName), pq.QuoteIdentifier(owner))
+		if _, err := txn.Exec(sql); err != nil {
+			return fmt.Errorf("error updating database OWNER: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
-	return err
+	if err := txn.Commit(); err != nil {
+		return fmt.Errorf("error committing database OWNER: %w", err)
+	}
+	return nil
 }
 
 func setAlterOwnership(db *DBConnection, d *schema.ResourceData) error {
@@ -501,48 +522,44 @@ func setAlterOwnership(db *DBConnection, d *schema.ResourceData) error {
 	if !alterOwnership {
 		return nil
 	}
-	currentUser := db.client.config.getDatabaseUsername()
-
 	dbName := d.Get(dbNameAttr).(string)
 
-	lockTxn, err := startTransaction(db.client, dbName)
-	if err := pgLockRole(lockTxn, currentUser); err != nil {
+	txn, err := startTransaction(db.client, dbName)
+	if err != nil {
 		return err
 	}
-	defer deferredRollback(lockTxn)
+	defer deferredRollback(txn)
 
-	currentOwner, err := getDatabaseOwner(db, dbName)
+	if err := pgLockRole(txn, db.client.config.getDatabaseUsername()); err != nil {
+		return err
+	}
+
+	currentOwner, err := getDatabaseOwner(txn, dbName)
 	if err != nil {
 		return fmt.Errorf("error getting current database OWNER: %w", err)
 	}
 
-	newOwner := d.Get(dbOwnerAttr).(string)
-
-	if currentOwner == newOwner {
+	if currentOwner == owner {
 		return nil
 	}
 
-	currentOwnerGranted, err := grantRoleMembership(db, currentOwner, currentUser)
-	if err != nil {
+	if err := withRolesGranted(txn, []string{currentOwner}, func() error {
+		sql := fmt.Sprintf("REASSIGN OWNED BY %s TO %s", pq.QuoteIdentifier(currentOwner), pq.QuoteIdentifier(owner))
+		if _, err := txn.Exec(sql); err != nil {
+			return fmt.Errorf("error reassigning objects owned by '%s': %w", currentOwner, err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	if currentOwnerGranted {
-		defer func() {
-			_, err = revokeRoleMembership(db, currentOwner, currentUser)
-		}()
-	}
-	sql := fmt.Sprintf("REASSIGN OWNED BY %s TO %s", pq.QuoteIdentifier(currentOwner), pq.QuoteIdentifier(newOwner))
-	if _, err := lockTxn.Exec(sql); err != nil {
-		return fmt.Errorf("error reassigning objects owned by '%s': %w", currentOwner, err)
-	}
 
-	if err := lockTxn.Commit(); err != nil {
+	if err := txn.Commit(); err != nil {
 		return fmt.Errorf("error committing reassign: %w", err)
 	}
 	return nil
 }
 
-func setDBTablespace(db QueryAble, d *schema.ResourceData) error {
+func setDBTablespace(db *DBConnection, d *schema.ResourceData) error {
 	if !d.HasChange(dbTablespaceAttr) {
 		return nil
 	}
@@ -555,6 +572,8 @@ func setDBTablespace(db QueryAble, d *schema.ResourceData) error {
 	} else {
 		sql = fmt.Sprintf("ALTER DATABASE %s SET TABLESPACE %s", pq.QuoteIdentifier(dbName), pq.QuoteIdentifier(tbspName))
 	}
+
+	defer db.client.suspendIdleConnections(dbName)()
 
 	if _, err := db.Exec(sql); err != nil {
 		return fmt.Errorf("error updating database TABLESPACE: %w", err)

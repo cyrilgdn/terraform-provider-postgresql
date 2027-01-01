@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"gocloud.dev/postgres"
 	_ "gocloud.dev/postgres/awspostgres"
 	"gocloud.dev/postgres/gcppostgres"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/api/impersonate"
 )
 
@@ -55,6 +57,7 @@ const (
 var (
 	dbRegistryLock sync.Mutex
 	dbRegistry     map[string]*DBConnection = make(map[string]*DBConnection, 1)
+	dbConnects     singleflight.Group
 
 	// Mapping of feature flags to versions
 	featureSupported = map[featureName]semver.Range{
@@ -189,6 +192,7 @@ type Config struct {
 	ConnectionRetryTimeoutSeconds   int
 	ConnMaxLifetimeSeconds          int
 	MaxConns                        int
+	MaxIdleConns                    int
 	ExpectedVersion                 semver.Version
 	SSLClientCert                   *ClientCertificateConfig
 	SSLRootCertPath                 string
@@ -253,6 +257,8 @@ func (c *Config) connParams() []string {
 	for key, value := range params {
 		paramsArray = append(paramsArray, fmt.Sprintf("%s=%s", key, url.QueryEscape(value)))
 	}
+	// Maps are iterated in random order, but dbRegistry needs the same connection string every time.
+	slices.Sort(paramsArray)
 
 	return paramsArray
 }
@@ -290,9 +296,18 @@ func (c *Config) getDatabaseUsername() string {
 // Callers must return their database resources. Use of QueryRow() or Exec() is encouraged.
 // Query() must have their rows.Close()'ed.
 func (c *Client) Connect() (*DBConnection, error) {
-	ctx := context.Background()
 	dsn := c.config.connStr(c.databaseName)
 
+	// Parallel calls for the same database share the same attempt, otherwise each one
+	// would open its own connection, whatever the value of max_connections.
+	conn, err, _ := dbConnects.Do(dsn, func() (any, error) { return c.connect(dsn) })
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*DBConnection), nil
+}
+
+func (c *Client) connect(dsn string) (*DBConnection, error) {
 	dbRegistryLock.Lock()
 	conn, found := dbRegistry[dsn]
 	dbRegistryLock.Unlock()
@@ -302,15 +317,14 @@ func (c *Client) Connect() (*DBConnection, error) {
 
 	// Dialing and retrying happen outside the lock so a slow/flaky connection
 	// to one DSN doesn't stall Connect() calls for other DSNs.
-	db, err := c.connectWithRetry(ctx, proxyDriverName, dsn)
+	db, err := c.connectWithRetry(context.Background(), proxyDriverName, dsn)
 	if err != nil {
 		return nil, err
 	}
 
-	// We don't want to retain connection
-	// So when we connect on a specific database which might be managed by terraform,
-	// we don't keep opened connection in case of the db has to be dropped in the plan.
-	db.SetMaxIdleConns(0)
+	// By default, connections are not retained, as the database might be managed by terraform
+	// and PostgreSQL refuses some operations on a database in use. See suspendIdleConnections.
+	db.SetMaxIdleConns(c.config.MaxIdleConns)
 	db.SetMaxOpenConns(c.config.MaxConns)
 	db.SetConnMaxLifetime(time.Duration(c.config.ConnMaxLifetimeSeconds) * time.Second)
 
@@ -333,14 +347,40 @@ func (c *Client) Connect() (*DBConnection, error) {
 
 	dbRegistryLock.Lock()
 	defer dbRegistryLock.Unlock()
-	if existing, found := dbRegistry[dsn]; found {
-		// Another goroutine won the race and already published a connection
-		// for this DSN; keep that one and discard ours.
-		_ = db.Close()
-		return existing, nil
-	}
 	dbRegistry[dsn] = conn
 	return conn, nil
+}
+
+// suspendIdleConnections closes the idle connections to the database, and does not keep any
+// until resume is called. PostgreSQL refuses to rename a database, to change its tablespace
+// or to use it as a template if there are connections to it.
+func (c *Client) suspendIdleConnections(database string) (resume func()) {
+	dbRegistryLock.Lock()
+	defer dbRegistryLock.Unlock()
+
+	conn, found := dbRegistry[c.config.connStr(database)]
+	if !found {
+		return func() {}
+	}
+
+	conn.SetMaxIdleConns(0)
+	return func() { conn.SetMaxIdleConns(c.config.MaxIdleConns) }
+}
+
+// connectOutsidePool opens a single connection to the same database as db, which does not count against
+// max_connections. The caller has to close it.
+//
+// It is for code which already holds a connection of the pool and needs a second one:
+// waiting for it in the pool blocks forever once all the connections are held this way.
+func (db *DBConnection) connectOutsidePool() (*DBConnection, error) {
+	dsn := db.client.config.connStr(db.client.databaseName)
+	conn, err := db.client.connectWithRetry(context.Background(), proxyDriverName, dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(1)
+
+	return &DBConnection{conn, db.client, db.version}, nil
 }
 
 // connectWithRetry opens a connection to dsn, retrying transient failures up

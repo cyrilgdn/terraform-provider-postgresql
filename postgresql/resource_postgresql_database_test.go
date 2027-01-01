@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"testing"
 
@@ -338,6 +339,197 @@ resource postgresql_database "test_db" {
 		},
 	})
 
+}
+
+// Managing databases must work with a single connection in the pool.
+// The provider used to wait for a second one while holding the first, which blocked forever.
+func TestAccPostgresqlDatabase_SingleConnection(t *testing.T) {
+	skipIfNotAcc(t)
+
+	config := getTestConfig(t)
+	stateConfig := func(firstOwner string) string {
+		// connect_timeout is part of the key of the connection pools, which are global:
+		// a value not used by any other test gives this test its own pool.
+		return fmt.Sprintf(`
+provider "postgresql" {
+  max_connections = 1
+  connect_timeout = 171
+}
+
+resource "postgresql_role" "owner" {
+  name = "single_conn_owner"
+}
+
+resource "postgresql_role" "new_owner" {
+  name = "single_conn_new_owner"
+}
+
+resource "postgresql_role" "other" {
+  name = "single_conn_other"
+}
+
+resource "postgresql_database" "test_db" {
+  name                   = "single_conn_db"
+  owner                  = postgresql_role.%s.name
+  is_template            = true
+  alter_object_ownership = true
+}
+
+resource "postgresql_database" "others" {
+  count = 3
+  name  = "single_conn_db${count.index}"
+  owner = postgresql_role.other.name
+}
+
+# Needs the same lock as the databases, on the same connection pool.
+resource "postgresql_default_privileges" "test" {
+  database    = "postgres"
+  owner       = "%s"
+  role        = postgresql_role.other.name
+  object_type = "table"
+  privileges  = ["SELECT"]
+}
+`, firstOwner, config.Username)
+	}
+
+	steps := []resource.TestStep{
+		{
+			Config: stateConfig("owner"),
+			Check: resource.ComposeTestCheckFunc(
+				testAccCheckPostgresqlDatabaseExists("postgresql_database.test_db"),
+				resource.TestCheckResourceAttr("postgresql_database.test_db", "owner", "single_conn_owner"),
+				checkUserMembership(t, config.Username, "single_conn_owner", false),
+			),
+		},
+	}
+	// Changing the owner requires to be a member of both roles, which the provider does not handle.
+	if os.Getenv("PGSUPERUSER") != "false" {
+		steps = append(steps, resource.TestStep{
+			Config: stateConfig("new_owner"),
+			Check:  resource.TestCheckResourceAttr("postgresql_database.test_db", "owner", "single_conn_new_owner"),
+		})
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps:             steps,
+	})
+}
+
+const idleConnectionsProviderConfig = `
+provider "postgresql" {
+  max_idle_connections = 5
+  connect_timeout      = 173
+}
+`
+
+// checkHasConnections checks that the provider kept connections open on the database.
+func checkHasConnections(t *testing.T, dbName string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		config := getTestConfig(t)
+		db, err := sql.Open("postgres", config.connStr("postgres"))
+		if err != nil {
+			return err
+		}
+		defer closeDB(t, db)
+
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM pg_stat_activity WHERE datname = $1", dbName).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			return fmt.Errorf("no connection kept open on database %s", dbName)
+		}
+		return nil
+	}
+}
+
+// PostgreSQL refuses to rename a database, or to use it as a template, if there are connections to it.
+func TestAccPostgresqlDatabase_IdleConnections(t *testing.T) {
+	skipIfNotAcc(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: idleConnectionsProviderConfig + `
+resource "postgresql_database" "test_db" {
+  name = "idle_conn_db"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+`,
+				Check: checkHasConnections(t, "idle_conn_db"),
+			},
+			{
+				Config: idleConnectionsProviderConfig + `
+resource "postgresql_database" "test_db" {
+  name = "idle_conn_renamed_db"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+
+resource "postgresql_database" "copy" {
+  name       = "idle_conn_copy_db"
+  template   = postgresql_database.test_db.name
+  depends_on = [postgresql_schema.test]
+}
+`,
+				Check: testAccCheckPostgresqlDatabaseExists("postgresql_database.copy"),
+			},
+		},
+	})
+}
+
+// PostgreSQL refuses to move a database to another tablespace if there are connections to it.
+func TestAccPostgresqlDatabase_IdleConnectionsTablespace(t *testing.T) {
+	skipIfNotAcc(t)
+	skipIfNotSuperuser(t)
+
+	config := getTestConfig(t)
+	dsn := config.connStr("postgres")
+	dbExecute(t, dsn+"&allow_in_place_tablespaces=on", "CREATE TABLESPACE idle_conn_tablespace LOCATION ''")
+	defer dbExecute(t, dsn, "DROP TABLESPACE idle_conn_tablespace")
+
+	stateConfig := func(tablespace string) string {
+		return idleConnectionsProviderConfig + fmt.Sprintf(`
+resource "postgresql_database" "test_db" {
+  name            = "idle_conn_moved_db"
+  tablespace_name = "%s"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+`, tablespace)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: stateConfig("pg_default"),
+				Check:  checkHasConnections(t, "idle_conn_moved_db"),
+			},
+			{
+				Config: stateConfig("idle_conn_tablespace"),
+				Check:  resource.TestCheckResourceAttr("postgresql_database.test_db", "tablespace_name", "idle_conn_tablespace"),
+			},
+		},
+	})
 }
 
 func checkUserMembership(

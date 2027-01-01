@@ -175,7 +175,16 @@ The following arguments are supported:
 * `connection_retry_timeout_seconds` - (Optional) Maximum total wait, in
   seconds, across all connection retries. The default is `5`.
 * `max_connections` - (Optional) Set the maximum number of open connections to
-  the database. The default is `20`.  Zero means unlimited open connections.
+  each database. The default is `20`.  Zero means unlimited open connections.
+  One more connection is opened while creating or dropping a database.
+* `max_idle_connections` - (Optional) Set the maximum number of idle connections
+  to keep open to each database, in order to reuse them. This makes Terraform faster
+  when there are many resources. The default is `0`, which means that connections are
+  closed after each use.  The idle connections count against the connection limit of
+  the server, so use a low value if the resources are spread over many databases.
+  PostgreSQL refuses to rename, move or copy a database in use. The provider closes its
+  own idle connections before doing so, but not the ones opened by another `provider`
+  block or by another Terraform run.
 * `conn_max_lifetime_seconds` - (Optional) Maximum lifetime of a connection,
   in seconds. The default is `0`.  Zero means unlimited.
 * `expected_version` - (Optional) Specify a hint to Terraform regarding the
