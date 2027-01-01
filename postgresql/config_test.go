@@ -75,6 +75,24 @@ func TestConfigConnStr(t *testing.T) {
 	}
 }
 
+// The connection string is the key of the connection pools, so it must not change between two calls.
+func TestConfigConnStrIsStable(t *testing.T) {
+	config := &Config{
+		Scheme:          "postgres",
+		SSLMode:         "disable",
+		ApplicationName: "Terraform provider",
+		ExpectedVersion: semver.MustParse("9.0.0"),
+		SSLRootCertPath: "/path/to/root.pem",
+	}
+
+	want := config.connStr("postgres")
+	for range 100 {
+		if got := config.connStr("postgres"); got != want {
+			t.Fatalf("Config.connStr() returned %q, then %q", want, got)
+		}
+	}
+}
+
 // flakyPingDriver is a fake database/sql/driver.Driver whose connections fail
 // to Ping a configurable number of times before succeeding, used to exercise
 // Client.connectWithRetry without a real PostgreSQL server.
