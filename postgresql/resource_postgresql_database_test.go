@@ -418,6 +418,120 @@ resource "postgresql_default_privileges" "test" {
 	})
 }
 
+const idleConnectionsProviderConfig = `
+provider "postgresql" {
+  max_idle_connections = 5
+  connect_timeout      = 173
+}
+`
+
+// checkHasConnections checks that the provider kept connections open on the database.
+func checkHasConnections(t *testing.T, dbName string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		config := getTestConfig(t)
+		db, err := sql.Open("postgres", config.connStr("postgres"))
+		if err != nil {
+			return err
+		}
+		defer closeDB(t, db)
+
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM pg_stat_activity WHERE datname = $1", dbName).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			return fmt.Errorf("no connection kept open on database %s", dbName)
+		}
+		return nil
+	}
+}
+
+// PostgreSQL refuses to rename a database, or to use it as a template, if there are connections to it.
+func TestAccPostgresqlDatabase_IdleConnections(t *testing.T) {
+	skipIfNotAcc(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: idleConnectionsProviderConfig + `
+resource "postgresql_database" "test_db" {
+  name = "idle_conn_db"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+`,
+				Check: checkHasConnections(t, "idle_conn_db"),
+			},
+			{
+				Config: idleConnectionsProviderConfig + `
+resource "postgresql_database" "test_db" {
+  name = "idle_conn_renamed_db"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+
+resource "postgresql_database" "copy" {
+  name       = "idle_conn_copy_db"
+  template   = postgresql_database.test_db.name
+  depends_on = [postgresql_schema.test]
+}
+`,
+				Check: testAccCheckPostgresqlDatabaseExists("postgresql_database.copy"),
+			},
+		},
+	})
+}
+
+// PostgreSQL refuses to move a database to another tablespace if there are connections to it.
+func TestAccPostgresqlDatabase_IdleConnectionsTablespace(t *testing.T) {
+	skipIfNotAcc(t)
+	skipIfNotSuperuser(t)
+
+	config := getTestConfig(t)
+	dsn := config.connStr("postgres")
+	dbExecute(t, dsn+"&allow_in_place_tablespaces=on", "CREATE TABLESPACE idle_conn_tablespace LOCATION ''")
+	defer dbExecute(t, dsn, "DROP TABLESPACE idle_conn_tablespace")
+
+	stateConfig := func(tablespace string) string {
+		return idleConnectionsProviderConfig + fmt.Sprintf(`
+resource "postgresql_database" "test_db" {
+  name            = "idle_conn_moved_db"
+  tablespace_name = "%s"
+}
+
+resource "postgresql_schema" "test" {
+  name     = "idle_conn_schema"
+  database = postgresql_database.test_db.name
+}
+`, tablespace)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: testAccProviderFactories,
+		CheckDestroy:      testAccCheckPostgresqlDatabaseDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: stateConfig("pg_default"),
+				Check:  checkHasConnections(t, "idle_conn_moved_db"),
+			},
+			{
+				Config: stateConfig("idle_conn_tablespace"),
+				Check:  resource.TestCheckResourceAttr("postgresql_database.test_db", "tablespace_name", "idle_conn_tablespace"),
+			},
+		},
+	})
+}
+
 func checkUserMembership(
 	t *testing.T, member, role string, shouldHaveRole bool,
 ) resource.TestCheckFunc {

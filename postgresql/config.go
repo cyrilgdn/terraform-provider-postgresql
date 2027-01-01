@@ -190,6 +190,7 @@ type Config struct {
 	ConnectionRetryTimeoutSeconds   int
 	ConnMaxLifetimeSeconds          int
 	MaxConns                        int
+	MaxIdleConns                    int
 	ExpectedVersion                 semver.Version
 	SSLClientCert                   *ClientCertificateConfig
 	SSLRootCertPath                 string
@@ -310,10 +311,9 @@ func (c *Client) Connect() (*DBConnection, error) {
 		return nil, err
 	}
 
-	// We don't want to retain connection
-	// So when we connect on a specific database which might be managed by terraform,
-	// we don't keep opened connection in case of the db has to be dropped in the plan.
-	db.SetMaxIdleConns(0)
+	// By default, connections are not retained, as the database might be managed by terraform
+	// and PostgreSQL refuses some operations on a database in use. See suspendIdleConnections.
+	db.SetMaxIdleConns(c.config.MaxIdleConns)
 	db.SetMaxOpenConns(c.config.MaxConns)
 	db.SetConnMaxLifetime(time.Duration(c.config.ConnMaxLifetimeSeconds) * time.Second)
 
@@ -344,6 +344,22 @@ func (c *Client) Connect() (*DBConnection, error) {
 	}
 	dbRegistry[dsn] = conn
 	return conn, nil
+}
+
+// suspendIdleConnections closes the idle connections to the database, and does not keep any
+// until resume is called. PostgreSQL refuses to rename a database, to change its tablespace
+// or to use it as a template if there are connections to it.
+func (c *Client) suspendIdleConnections(database string) (resume func()) {
+	dbRegistryLock.Lock()
+	defer dbRegistryLock.Unlock()
+
+	conn, found := dbRegistry[c.config.connStr(database)]
+	if !found {
+		return func() {}
+	}
+
+	conn.SetMaxIdleConns(0)
+	return func() { conn.SetMaxIdleConns(c.config.MaxIdleConns) }
 }
 
 // connectOutsidePool opens a single connection to the same database as db, which does not count against

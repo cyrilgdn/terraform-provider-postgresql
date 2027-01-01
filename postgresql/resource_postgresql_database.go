@@ -177,8 +177,10 @@ func createDatabase(db *DBConnection, d *schema.ResourceData) error {
 
 	switch v, ok := d.GetOk(dbTemplateAttr); {
 	case ok && strings.ToUpper(v.(string)) == "DEFAULT":
+		defer db.client.suspendIdleConnections("template1")()
 		fmt.Fprint(b, " TEMPLATE DEFAULT")
 	case ok:
+		defer db.client.suspendIdleConnections(v.(string))()
 		fmt.Fprint(b, " TEMPLATE ", pq.QuoteIdentifier(v.(string)))
 	case v.(string) == "":
 		fmt.Fprint(b, " TEMPLATE template0")
@@ -446,7 +448,7 @@ func resourcePostgreSQLDatabaseUpdate(db *DBConnection, d *schema.ResourceData) 
 	return resourcePostgreSQLDatabaseReadImpl(db, d)
 }
 
-func setDBName(db QueryAble, d *schema.ResourceData) error {
+func setDBName(db *DBConnection, d *schema.ResourceData) error {
 	if !d.HasChange(dbNameAttr) {
 		return nil
 	}
@@ -457,6 +459,8 @@ func setDBName(db QueryAble, d *schema.ResourceData) error {
 	if n == "" {
 		return errors.New("error setting database name to an empty string")
 	}
+
+	defer db.client.suspendIdleConnections(o)()
 
 	sql := fmt.Sprintf("ALTER DATABASE %s RENAME TO %s", pq.QuoteIdentifier(o), pq.QuoteIdentifier(n))
 	if _, err := db.Exec(sql); err != nil {
@@ -555,7 +559,7 @@ func setAlterOwnership(db *DBConnection, d *schema.ResourceData) error {
 	return nil
 }
 
-func setDBTablespace(db QueryAble, d *schema.ResourceData) error {
+func setDBTablespace(db *DBConnection, d *schema.ResourceData) error {
 	if !d.HasChange(dbTablespaceAttr) {
 		return nil
 	}
@@ -568,6 +572,8 @@ func setDBTablespace(db QueryAble, d *schema.ResourceData) error {
 	} else {
 		sql = fmt.Sprintf("ALTER DATABASE %s SET TABLESPACE %s", pq.QuoteIdentifier(dbName), pq.QuoteIdentifier(tbspName))
 	}
+
+	defer db.client.suspendIdleConnections(dbName)()
 
 	if _, err := db.Exec(sql); err != nil {
 		return fmt.Errorf("error updating database TABLESPACE: %w", err)

@@ -1,9 +1,10 @@
 package postgresql
 
 import (
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"database/sql"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -120,4 +121,25 @@ func buildResourceData(objectType string, t *testing.T) *schema.ResourceData {
 	m := make(map[string]any)
 	m["object_type"] = objectType
 	return schema.TestResourceDataRaw(t, testSchema, m)
+}
+
+// Connections can be reused, so the locks must not change their settings after the transaction.
+func TestAccLocksRestoreStatementTimeout(t *testing.T) {
+	skipIfNotAcc(t)
+
+	config := getTestConfig(t)
+	db, err := sql.Open("postgres", config.connStr("postgres")+"&statement_timeout=12345")
+	assert.NoError(t, err)
+	defer closeDB(t, db)
+	db.SetMaxOpenConns(1)
+
+	txn, err := db.Begin()
+	assert.NoError(t, err)
+	assert.NoError(t, pgLockRole(txn, config.Username))
+	assert.NoError(t, pgLockDatabase(txn, "postgres"))
+	assert.NoError(t, txn.Commit())
+
+	var timeout string
+	assert.NoError(t, db.QueryRow("SHOW statement_timeout").Scan(&timeout))
+	assert.Equal(t, "12345ms", timeout)
 }
