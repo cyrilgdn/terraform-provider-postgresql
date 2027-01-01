@@ -21,6 +21,7 @@ import (
 	"gocloud.dev/postgres"
 	_ "gocloud.dev/postgres/awspostgres"
 	"gocloud.dev/postgres/gcppostgres"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/api/impersonate"
 )
 
@@ -56,6 +57,7 @@ const (
 var (
 	dbRegistryLock sync.Mutex
 	dbRegistry     map[string]*DBConnection = make(map[string]*DBConnection, 1)
+	dbConnects     singleflight.Group
 
 	// Mapping of feature flags to versions
 	featureSupported = map[featureName]semver.Range{
@@ -294,9 +296,18 @@ func (c *Config) getDatabaseUsername() string {
 // Callers must return their database resources. Use of QueryRow() or Exec() is encouraged.
 // Query() must have their rows.Close()'ed.
 func (c *Client) Connect() (*DBConnection, error) {
-	ctx := context.Background()
 	dsn := c.config.connStr(c.databaseName)
 
+	// Parallel calls for the same database share the same attempt, otherwise each one
+	// would open its own connection, whatever the value of max_connections.
+	conn, err, _ := dbConnects.Do(dsn, func() (any, error) { return c.connect(dsn) })
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*DBConnection), nil
+}
+
+func (c *Client) connect(dsn string) (*DBConnection, error) {
 	dbRegistryLock.Lock()
 	conn, found := dbRegistry[dsn]
 	dbRegistryLock.Unlock()
@@ -306,7 +317,7 @@ func (c *Client) Connect() (*DBConnection, error) {
 
 	// Dialing and retrying happen outside the lock so a slow/flaky connection
 	// to one DSN doesn't stall Connect() calls for other DSNs.
-	db, err := c.connectWithRetry(ctx, proxyDriverName, dsn)
+	db, err := c.connectWithRetry(context.Background(), proxyDriverName, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -336,12 +347,6 @@ func (c *Client) Connect() (*DBConnection, error) {
 
 	dbRegistryLock.Lock()
 	defer dbRegistryLock.Unlock()
-	if existing, found := dbRegistry[dsn]; found {
-		// Another goroutine won the race and already published a connection
-		// for this DSN; keep that one and discard ours.
-		_ = db.Close()
-		return existing, nil
-	}
 	dbRegistry[dsn] = conn
 	return conn, nil
 }
